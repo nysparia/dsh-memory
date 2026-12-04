@@ -37,7 +37,17 @@ test('K4 身份取自会话标识第二段（不新增维度）', () => {
   const src = readFileSync(new URL('../src/hooks.ts', import.meta.url), 'utf8')
   assert.ok(src.includes('function sessionUnitOf('), '缺身份解析函数')
   assert.ok(/parts\[2\]/.test(src), '身份必须取五元组第二段')
-  assert.ok(src.includes('formatTimelineDecayed(dedupeRepeatedItems(timelinePayload, seenMap, 2),'), '注入侧需把身份传进渲染')
+  // 判据（注入内核抽取后形态变了、语义未变）：注入侧的**渲染调用**必须带当前会话身份，
+  // 且去重仍走「本会话 seenMap + cap=2」。原先这里钉的是单表达式
+  // `formatTimelineDecayed(dedupeRepeatedItems(timelinePayload, seenMap, 2), …)`；
+  // 内核抽取后两步拆成了两条语句（预览面要读去重后的条目数做诊断），故改成按
+  // 「渲染调用带 unit」+「去重带 seenMap/2」两条正则钉住同一不变量。
+  // 行为面（身份真的影响了渲染结果）另由 K1/K2/K3 与 test/inject-preview.test.ts 的
+  // C1（预览与真注入逐字一致）钉住。
+  assert.ok(/formatTimelineDecayed\(deduped,\s*\{\s*unit: sessionUnitOf\(sid\)\s*\}\)/.test(src),
+    '注入侧需把身份传进渲染')
+  assert.ok(/dedupeRepeatedItems\(timelinePayload,\s*seenMap,\s*2\)/.test(src),
+    '注入侧去重必须按本会话 seenMap + cap=2')
 })
 
 test('K5 未登记身份必须给出定义与文档链接（可排查）', () => {

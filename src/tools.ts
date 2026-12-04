@@ -14,6 +14,8 @@ import type { Context } from '@deepseek-ai/cordis'
 // `import type`（编译期擦除，运行期不解析）。
 import type { ParameterPropertySpec, ParameterSchemaSpec, ValueSchemaSpec } from '@deepseek-ai/dsh-tools'
 import type { LingshuBridge, McpTool } from './bridge.ts'
+// 注入预览（仅调试）：结果类型与注册面共用 hooks 的内核类型（纯类型导入，运行期不解析）。
+import type { InjectionPreviewResult } from './hooks.ts'
 // B 治本批（2026-10-06）：写归因注入单点（运行期会话 → 写归因调用）。
 // 运行时导入写 `.js`（本仓口径：type-only 才写 `.ts`，tsconfig 未开
 // allowImportingTsExtensions —— 值导入写 `.ts` 会 TS5097 编译失败）。
@@ -301,4 +303,111 @@ export async function registerLingshuTools(
 
 interface McpCallResultLike {
   content: Array<{ type: string; text?: string; [key: string]: unknown }>
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// 注入成品预览（**仅调试**）：`mdcg_inject_preview`
+//
+// 这个工具**不在** MCP 工具清单里（它由插件自己实现，不是从 md_cg 拉来的），
+// 且**默认不注册**——`memory.injectDebug` 或 env `MDCG_INJECT_DEBUG=1` 才注册
+// （判据在 src/index.ts 的 injectDebugEnabled）。关闭时连 defineTool 都不 import，
+// 对 ctx.tools 的影响为零（工具目录与既有行为一字不变）。
+//
+// 它返回的是**真注入的同一份内核产物**（hooks 的 buildInjectionBlocksKernel），
+// 不是另一套渲染：预览与真注入共用代码，才不会有「预览好看、真注入不是这样」的漂移。
+// ───────────────────────────────────────────────────────────────────────────
+
+/** 预览工具名（关闭开关时不存在）。 */
+export const INJECT_PREVIEW_TOOL = 'mdcg_inject_preview'
+
+/** 注册注入预览工具；返回取消注册函数。`preview` 由 installMemoryHooks 的 disposer 提供。 */
+export async function registerInjectPreviewTool(
+  ctx: Context,
+  preview: (args: { session?: string; limit?: number }) => Promise<InjectionPreviewResult>,
+): Promise<() => void> {
+  let defineTool: typeof import('@deepseek-ai/dsh-tools').defineTool
+  try {
+    ({ defineTool } = await import('@deepseek-ai/dsh-tools'))
+  } catch (err) {
+    throw new Error(
+      '无法加载 @deepseek-ai/dsh-tools（注入预览工具注册依赖 DSH 宿主提供的该包）——'
+      + '请确认插件运行在 DSH 宿主内。'
+      + `原始错误：${err instanceof Error ? err.message : String(err)}`)
+  }
+  const dispose = ctx.tools.register(defineTool({
+    name: INJECT_PREVIEW_TOOL,
+    description:
+      '【仅调试】预览自动注入的**块正文**：返回与真实注入同一份内核渲染出的块'
+      + '（label / body / chars）与诊断（每块来源、命中条数、被截断/去重/脱敏的读数、'
+      + '以及「为什么这块是空的」）。零副作用：不写记忆库、不落审计、不消耗注入去重配额，'
+      + '连续预览不会改变真实注入。session 缺省=当前会话；limit 缺省=memory.autoRecallLimit'
+      + '（改了 limit 就与真实注入不再逐字可比）。'
+      + '⚠️ 边界：只到「块正文」为止——最外层 renderUntrustedMemoryBlock 的'
+      + ' 边界包裹/免责声明（renderUntrustedMemoryBlock）与 neutralizeUntrustedBoundary'
+      + ' 打断不在预览内'
+      + '（真注入在 push/发消息站点才做），故它不是模型看到的最终字节；'
+      + ' 逢十轮提醒（memory.turnReminder，走 pendingReminder 独立通道）同样不在预览内。'
+      + '仅当 memory.injectDebug=true 或 MDCG_INJECT_DEBUG=1 时本工具存在。',
+    parameters: {
+      session: {
+        type: 'string',
+        description: '目标会话标识；不传 = 当前会话（宿主尚未观测到会话时为空串）。',
+      },
+      limit: {
+        type: 'number',
+        description: '临时覆盖召回条数（1~10）；不传 = memory.autoRecallLimit，'
+          + '此时输出与真实注入逐字一致。',
+      },
+    },
+    output: {
+      schema: { type: 'json' } as never,
+      render(_args: unknown, value: unknown) {
+        return [{ type: 'text', text: renderInjectPreview(value as InjectionPreviewResult) }]
+      },
+    },
+    timeoutMs: 60_000,
+    // 只读取数 + 一次性克隆的状态：并发安全（与只读工具同档）。
+    isConcurrencySafe: () => true,
+    async execute(args: Record<string, unknown>) {
+      const session = typeof args['session'] === 'string' ? args['session'] : undefined
+      const limit = typeof args['limit'] === 'number' ? args['limit'] : undefined
+      return await preview({
+        ...(session === undefined ? {} : { session }),
+        ...(limit === undefined ? {} : { limit }),
+      }) as never
+    },
+  }))
+  ctx.logger.info(
+    `dsh-memory: 注入预览工具已注册（${INJECT_PREVIEW_TOOL}；仅调试面，`
+    + '受 memory.injectDebug 或 MDCG_INJECT_DEBUG=1 控制）')
+  return dispose
+}
+
+/** 预览结果的**人读**渲染：正文原样给（不转义换行），诊断给 JSON。
+ *
+ *  为什么不整体 JSON.stringify：正文里的换行被转义成 `\n` 后，人要一行行对照
+ *  「真注入到底长什么样」几乎不可能——那正是本工具存在的理由。
+ *
+ *  ⚠️ 抬头写「块正文」而不是「成品」：预览止于内核产物，不含 push/发消息站点的
+ *  `renderUntrustedMemoryBlock` 包裹与 `neutralizeUntrustedBoundary` 打断，
+ *  也不含逢十轮提醒块。夸大一分，排障时就会多信一分。 */
+export function renderInjectPreview(value: InjectionPreviewResult): string {
+  const parts: string[] = [
+    `【注入块正文预览】ok=${String(value.ok)} session=${value.session || '(空)'}`
+    + ` blocks=${String(value.blocks.length)} total_chars=${String(value.total_chars)}`,
+    // ⚠️ 此处**不得**写边界标记字面量：守卫 test/untrusted_memory ⑦ 要求该字面量
+    // 只出现在 src/lib/prompt_safety.ts（单点），散落副本一律判红。
+    '（边界：只到块正文；renderUntrustedMemoryBlock 的边界包裹/免责声明与'
+    + ' neutralizeUntrustedBoundary 打断，以及逢十轮提醒块，都不在预览内）',
+  ]
+  value.blocks.forEach((b, i) => {
+    parts.push(`──── ${String(i + 1)}. ${b.label}（${String(b.chars)} 字）────`)
+    parts.push(b.body)
+  })
+  if (value.blocks.length === 0) {
+    parts.push('（零块：真实注入此刻同样不下发任何块——原因见下面 diagnostics.blocks[].skip_reason）')
+  }
+  parts.push('──── diagnostics ────')
+  parts.push(JSON.stringify(value.diagnostics, null, 2))
+  return parts.join('\n')
 }

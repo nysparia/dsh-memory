@@ -42,6 +42,7 @@ import { installConsoleWeb } from './lib/console_web.mjs'
  *     identity: '灵枢'
  *     memory:
  *       userMessage: true
+ *       # injectDebug: true   # 仅调试：注册 mdcg_inject_preview（注入成品预览，默认关）
  * ```
  */
 
@@ -51,7 +52,7 @@ import { appendFileSync, mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { LingshuBridge, type McpCallResult } from './bridge.js'
-import { registerLingshuTools, type ToolSelection } from './tools.js'
+import { registerLingshuTools, registerInjectPreviewTool, type ToolSelection } from './tools.js'
 import { installMemoryHooks, type MemoryHooksOptions } from './hooks.js'
 // LIB 本地库：角色扮演网页 / 互维维护 / 白箱 LLM 适配器统一收在 src/lib/。
 import { installRoleplayWeb } from './lib/roleplay_web.js'
@@ -81,6 +82,22 @@ function probeApplyError(err: unknown): void {
 }
 
 export const name = 'dsh-memory'
+
+/** 注入预览（`mdcg_inject_preview`）的开关判据：配置项 OR 环境变量，**任一为真即开**。
+ *
+ *  - `memory.injectDebug === true` → 开；
+ *  - env `MDCG_INJECT_DEBUG` ∈ {1,true,on}（大小写不敏感、可带空白）→ 开。
+ *
+ *  为什么是 OR 而不是「配置优先覆盖 env」：定稿原文是「二者任一为真即开」；且配置项
+ *  缺省 false，若让 false 压住 env，环境变量就永远无法开启（那等于没有兜底）。
+ *
+ *  关闭时必须**完全不注册**工具（不是注册后再拒绝）——调用点在 apply 里直接短路，
+ *  连 `@deepseek-ai/dsh-tools` 都不 import。 */
+export function injectDebugEnabled(memory?: { injectDebug?: boolean } | null): boolean {
+  if (memory?.injectDebug === true) return true
+  const raw = String(process.env.MDCG_INJECT_DEBUG ?? '').trim().toLowerCase()
+  return raw === '1' || raw === 'true' || raw === 'on'
+}
 
 /** P1 修复（GPT 审查）：MCP 调用的标准结果在 content[].text，
  * 代码此前误读不存在的 .result 字段导致互维拿不到 judgment/best/复核文本 */
@@ -224,8 +241,13 @@ export const Config: z<Config> = z.object({
       injectVia: z.union([z.const('message'), z.const('context')]).default('message'),
       /** fork 2026-11-27：消息通道的最小发送间隔（毫秒，0 = 只在内容变化时发）。 */
       injectIntervalMs: z.number().default(0),
+      /** **仅调试**：注册注入成品预览工具 `mdcg_inject_preview`（默认 false）。
+       *  false ⇒ 该工具**完全不注册**（对 ctx.tools 零影响，工具目录与既有行为一字不变）；
+       *  true ⇒ 可调用，返回与真实注入同一份内核渲染的块 + 诊断。
+       *  env `MDCG_INJECT_DEBUG=1` 亦可开启（二者任一为真即开，见 injectDebugEnabled）。 */
+      injectDebug: z.boolean().default(false),
     })
-    .default({ userMessage: true, assistantMessage: false, toolResult: false, importance: 0.6, autoRecall: true, autoRecallLimit: 4, autoRecallIdentity: false, turnReminder: 10, desensitize: true, dedupe: true, contextWindow: { enabled: true, turns: 10 }, injectVia: 'message', injectIntervalMs: 0 }),
+    .default({ userMessage: true, assistantMessage: false, toolResult: false, importance: 0.6, autoRecall: true, autoRecallLimit: 4, autoRecallIdentity: false, turnReminder: 10, desensitize: true, dedupe: true, contextWindow: { enabled: true, turns: 10 }, injectVia: 'message', injectIntervalMs: 0, injectDebug: false }),
   toolCallTimeoutMs: z.number().default(60_000),
   maxRetryDelayMs: z.number().default(30_000),
   failOnStartupError: z.boolean().default(false),
@@ -493,7 +515,21 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       disposers.push(() => { if (toolsPoll) clearInterval(toolsPoll) })
     }
     // 自动记忆：沉淀进 md_cg 认知图（记忆唯一真源）。mdcg=null 时整体停用。
-    disposers.push(installMemoryHooks(ctx, mdcg, config.memory))
+    const memoryHooks = installMemoryHooks(ctx, mdcg, config.memory)
+    disposers.push(memoryHooks)
+    // 注入成品预览（**仅调试**）：关闭时**零注册**——不 import dsh-tools、不碰 ctx.tools，
+    // 工具目录与既有行为一字不变；开启时注册 `mdcg_inject_preview`。
+    // 注册失败只告警：它是调试面，不该把整包激活拉下来。
+    if (injectDebugEnabled(config.memory)) {
+      try {
+        disposers.push(await registerInjectPreviewTool(
+          ctx,
+          (args) => memoryHooks.previewInjection(args),
+        ))
+      } catch (err) {
+        ctx.logger.warn(`dsh-memory: 注入预览工具注册失败（仅调试面，不影响记忆功能）：${String(err)}`)
+      }
+    }
     // 角色扮演网页（同源挂载 /roleplay）：生成能力走可选「身体」后端（capability），
     // 转录/历史/翻译/落图走大脑（mdcg）。capability=null 时生成接口 fail-closed。
     await installRoleplayWeb(ctx, capability, config, disposers, mdcg)

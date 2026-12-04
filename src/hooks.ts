@@ -172,6 +172,12 @@ export interface MemoryHooksOptions {
    *  数字 > 0 时，同一块在间隔内即使内容变化也只发一次，用于压住工具密集回合里的
    *  高频追加（`dsh-time-context` 用同类节流，缺省 10 分钟）。 */
   injectIntervalMs?: number
+  /** **仅调试**：是否注册注入成品预览工具 `mdcg_inject_preview`（默认 false）。
+   *
+   *  ⚠️ 判据与**注册时机**在 `src/index.ts`（`injectDebugEnabled`：配置项 OR env
+   *  `MDCG_INJECT_DEBUG=1`），本钩子内核**不读**这一项——它只决定宿主侧注册与否，
+   *  与内核渲染无关。缺省 false ⇒ 工具完全不注册（对 ctx.tools 零影响）。 */
+  injectDebug?: boolean
 }
 
 /** 从 ContentBlock[] 提取纯文本。 */
@@ -987,10 +993,493 @@ export function eventReceivedAt(event: unknown): number | null {
   return typeof t === 'number' && Number.isFinite(t) && t > 0 ? t / 1000 : null
 }
 
-export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: MemoryHooksOptions): () => void {
+// ═══════════════════════════════════════════════════════════════════════════
+// 注入内核（**单点**）：真实注入路径与 `mdcg_inject_preview`（仅调试）共用这一份取数/渲染。
+//
+// 为什么必须共用：预览的全部价值在「它显示的就是真注入」。若预览另抄一份渲染逻辑，
+// 两份迟早漂移（改一处忘一处），预览就会给出**看起来对**的假证据——比没有预览更坏。
+// 故内核是唯一实现，`installMemoryHooks` 里的 buildInjectionBlocks 只是它的参数绑定。
+//
+// 零副作用（预览侧的硬约束，改这里时勿回退）：
+//   ① 内核只**读**图（timeline / read / sessionRecall）与既有的渲染纯函数；
+//   ② 内核唯一会推进的状态是**去重配额表**（`seenStore`，即 injectSeen 的内容）。
+//      `advanceState=false`（预览）时内核先深克隆一份再写——调用方就算误传真实
+//      injectSeen 也写不进真实表，「看一次预览 ⇒ 真注入少一条」在此被切断；
+//   ③ `injectSeen` / `lastSent` / `lastInjected` / `lastUserText` / `pendingReminder`
+//      等实例级状态一律经**参数**进出：内核拿不到它们的容器，也就无法顺手改一个；
+//   ④ 不写记忆库、不落 `_audit.jsonl`（审计只在 installMemoryHooks 的写入/过滤分支里记）。
+// ═══════════════════════════════════════════════════════════════════════════
+
+/** 一块待注入内容。`body` 是**未包裹**的正文（已脱敏、已截断）；
+ *  `label` 是块标题（contexts 通道把它拼在正文前）；`name` 是归属名与去重键。 */
+export interface InjectionBlock { name: string; label: string; body: string }
+
+/** 注入块类别（诊断面的稳定枚举）。 */
+export type InjectionBlockKind = 'recent-memory' | 'identity-anchor' | 'session-window'
+
+/** 内核可见的图客户端面（**显式收窄**：预览拿不到 remember/write 这类写方法）。 */
+export interface InjectionKernelGraph {
+  isReady(): boolean
+  timeline(limit?: number, extra?: Record<string, unknown>): Promise<unknown>
+  read(query: string, extra?: Record<string, unknown>): Promise<unknown>
+  sessionRecall(session: string, recentLimit: number, budgetTokens: number): Promise<unknown>
+}
+
+/** 内核日志面（与 ctx.logger 兼容的最小子集）。 */
+export interface InjectionKernelLogger {
+  info(message: string): void
+  warn(message: string): void
+}
+
+/** 脱敏发生在哪一层（诊断面三态；判据见 InjectionBlockReport.desensitized）。 */
+export type InjectionRedaction = 'none' | 'renderer' | 'block'
+
+/** 单块诊断：回答「这块为什么是空的 / 少了哪些字」。 */
+export interface InjectionBlockReport {
+  kind: InjectionBlockKind
+  /** 块归属名（与 assembly.contexts / 消息账本里的 name 同源）。 */
+  name: string
+  label: string
+  /** 人话来源：这块从哪儿取来（诊断第一问）。 */
+  source: string
+  /** 服务端返回的源条目数。 */
+  fetched_items: number
+  /** 进入渲染的条目数（时间线=去重后条目；身份/窗口=渲染出的行数）。 */
+  kept_items: number
+  /** 被 `dedupeRepeatedItems` 按 per-session cap（2）丢弃的条目数。 */
+  dedupe_dropped: number
+  /** 渲染出的非空行数。 */
+  rendered_lines: number
+  /** 合成文本长度（未截断、未脱敏）。 */
+  raw_chars: number
+  /** 被外层 `truncateSafe(text, RECALL_MAX_CHARS)` 截掉的字符数（块内逐条预算截断
+   *  已体现在 raw_chars 里，不重复计）。 */
+  truncated_chars: number
+  /** 脱敏改写的净字符差（`截断后长度 − 脱敏后长度`；占位串比原文长时为负）。 */
+  desense_chars: number
+  /** 是否发生脱敏，以及**由哪一层**做的（issue #563① 先把块内渲染器脱敏，块级
+   *  `desensitize()` 是第二道）。`renderer` = 源条目里命中凭据形态（由块内渲染器
+   *  的先脱敏后截断处理）；`block` = 块级 desensitize 改写了正文；`none` = 未命中。 */
+  desensitized: InjectionRedaction
+  /** 是否真的产出该块；false 时看 skip_reason。 */
+  emitted: boolean
+  /** 未产出的原因（emitted=true 时为 null）。字面写清「为什么空」。 */
+  skip_reason: string | null
+  /** 该类块特有的计数（knowledge_items / anchor_items / window_degraded 等）。 */
+  details: Record<string, unknown>
+}
+
+/** 整份诊断。 */
+export interface InjectionDiagnostics {
+  session: string
+  /** 图是否就绪（false 时三块通常全空——取数会抛，已在 skip_reason 里记下）。 */
+  graph_ready: boolean
+  inject_via: string
+  auto_recall_enabled: boolean
+  /** 实际生效的召回条数（配置 clamp 后）。 */
+  auto_recall_limit: number
+  /** 是否被预览的 limit 参数覆盖（覆盖后与真注入不再逐字可比）。 */
+  recall_limit_overridden: boolean
+  identity_block_enabled: boolean
+  context_window: { enabled: boolean; turns: number }
+  /** 去重 cap（与 `dedupeRepeatedItems(..., 2)` 同源）。 */
+  dedupe_cap: number
+  /** 配额表键（`sid || '__no_sid__'`）。 */
+  seen_key: string
+  /** 内核是否推进了状态。真实注入 true；预览必须恒为 false。 */
+  state_advanced: boolean
+  blocks_emitted: number
+  total_chars: number
+  /** 人话提示（空会话 / 关闭态 / limit 被覆盖 / 脱敏生效…）。 */
+  notes: string[]
+  blocks: InjectionBlockReport[]
+}
+
+/** 内核入参（**唯一**的取数/渲染入口）。 */
+export interface InjectionKernelDeps {
+  session: string
+  graph: InjectionKernelGraph
+  opts: MemoryHooksOptions
+  /** 去重配额**整表**（会话 → (layer|preview) → 已注入次数）。真实路径传实例级
+   *  injectSeen；预览传一次性深克隆 ⇒ 预览不吃真实配额（本任务的硬验收点）。 */
+  seenStore: Map<string, Map<string, number>>
+  /** issue #749 的查询式检索种子（最近一条真实用户消息）。**由调用方取**——
+   *  内核不碰 lastUserText 容器（零副作用第 ③ 条）。 */
+  queryText?: string
+  /** 是否允许推进状态。false（预览）= 内核先深克隆 seenStore 再写。 */
+  advanceState: boolean
+  cw: { enabled: boolean; turns: number }
+  logger: InjectionKernelLogger
+  /** 取数上限覆盖（**仅预览的 limit 参数**用）。缺省 = opts.autoRecallLimit。 */
+  recallLimitOverride?: number
+}
+
+/** 去重配额表的**深克隆**（值全是 number，一层足够）：预览只写这份克隆。 */
+export function cloneSeenStore(
+  store: Map<string, Map<string, number>>,
+): Map<string, Map<string, number>> {
+  const out = new Map<string, Map<string, number>>()
+  for (const [key, counts] of store) out.set(key, new Map(counts))
+  return out
+}
+
+/** 这段原文**会不会**被脱敏规则改写？与 `redactKeepPlaceholders` / `desensitize`
+ *  同一套规则（SENSITIVE_PATTERNS 单点），只回答「命中与否」，不做替换。
+ *  用途：诊断面区分「脱敏发生在块内渲染器」还是「发生在块级 desensitize」。 */
+function wouldRedact(text: string): boolean {
+  return redactKeepPlaceholders(text) !== text
+}
+
+/** 载荷 → 条目数组（与各渲染器同口径：`{items:[…]}` / 防御式空）。 */
+function itemsOf(payload: unknown): Array<Record<string, unknown>> {
+  if (payload && typeof payload === 'object'
+    && Array.isArray((payload as { items?: unknown }).items)) {
+    return (payload as { items: Array<Record<string, unknown>> }).items
+  }
+  return []
+}
+
+/** 非空行数（诊断读数：从**产物**数，不重算渲染判据）。 */
+function countLines(text: string): number {
+  if (!text) return 0
+  return text.split('\n').filter((line) => line.trim()).length
+}
+
+/**
+ * 取数 + 渲染三块内容（**内核**）。分块降级：单块失败只 warn 并跳过该块，
+ * 绝不越过会话流边界。
+ *
+ * 返回 `blocks`（与旧实现逐字段相同的块）与 `diagnostics`（预览用；真实注入丢弃）。
+ * ⚠️ `diagnostics` 的构造不得改变任何渲染判据——它只读中间量，不参与决定。
+ */
+export async function buildInjectionBlocksKernel(deps: InjectionKernelDeps): Promise<{
+  blocks: InjectionBlock[]
+  diagnostics: InjectionDiagnostics
+}> {
+  const { session: sid, graph, opts, cw } = deps
+  const logger = deps.logger
+  const blocks: InjectionBlock[] = []
+  const reports: InjectionBlockReport[] = []
+  const notes: string[] = []
+
+  const configuredLimit = Math.max(1, Math.min(10, opts.autoRecallLimit || 4))
+  const wantedLimit = deps.recallLimitOverride
+  const overridden = typeof wantedLimit === 'number' && Number.isFinite(wantedLimit)
+  const recallLimit = overridden
+    ? Math.max(1, Math.min(10, Math.floor(wantedLimit as number)))
+    : configuredLimit
+
+  // 配额表：唯一会被推进的状态。预览（advanceState=false）先深克隆——即使调用方误传
+  // 真实 injectSeen，也写不进真实表（第二道保险；第一道是调用方传克隆）。
+  const seenStore = deps.advanceState ? deps.seenStore : cloneSeenStore(deps.seenStore)
+  const seenKey = sid || '__no_sid__'
+  let seenMap = seenStore.get(seenKey)
+  if (!seenMap) { seenMap = new Map<string, number>(); seenStore.set(seenKey, seenMap) }
+
+  // ── ① 最近记忆（含 issue #749 跨会话 knowledge 浮现）────────────────────
+  const recallReport: InjectionBlockReport = {
+    kind: 'recent-memory',
+    name: 'lingshu:auto-recall',
+    label: '【灵枢最近记忆】',
+    source: 'stg timeline（本会话）+ cg read（跨会话 knowledge，#749）',
+    fetched_items: 0, kept_items: 0, dedupe_dropped: 0, rendered_lines: 0,
+    raw_chars: 0, truncated_chars: 0, desense_chars: 0, desensitized: 'none',
+    emitted: false, skip_reason: null, details: { knowledge_items: 0, identity_hint: false },
+  }
+  reports.push(recallReport)
+  try {
+    const timelinePayload = await graph.timeline(recallLimit, sid ? { session: sid } : {})
+    const timelineItems = itemsOf(timelinePayload)
+    recallReport.fetched_items = timelineItems.length
+    // issue #749：拿最近一条用户消息做一次查询式检索，**不带会话过滤**——不走会话
+    // 过滤才可能跨会话；private/secret 属会话绑定档，服务端 _readable 会挡住。
+    let knowItems: Array<Record<string, unknown>> = []
+    try {
+      const q749 = deps.queryText
+      if (q749) {
+        const kr = await graph.read(q749.slice(0, 200), { k: recallLimit })
+        knowItems = normalizeReadItems(kr)
+          // 只取非 contextual 层：contextual 由 timeline 块负责，避免同一批裸消息被两条通路各贴一遍。
+          .filter((it) => String((it || {})['layer'] ?? '') !== 'contextual')
+          // 条件闸判不可用（issue #722）的不进注入面
+          .filter((it) => it['usable'] !== false)
+      }
+    } catch (err) {
+      logger.info(`dsh-memory: 跨会话知识检索未生效（已跳过）: ${redactForLog(err)}`)
+    }
+    let knowText = ''
+    if (knowItems.length) {
+      const seenIds = new Set<string>()
+      const lines749: string[] = []
+      for (const it of knowItems) {
+        const id749 = String((it || {})['id'] ?? '')
+        if (!id749 || seenIds.has(id749)) continue
+        seenIds.add(id749)
+        const layer749 = String((it || {})['layer'] ?? '')
+        const prev749 = String((it || {})['preview'] ?? '').replace(/\s+/g, ' ').trim()
+        if (!prev749) continue
+        lines749.push(`- [${layer749 || 'knowledge'}] ${prev749}`)
+        if (lines749.length >= recallLimit) break
+      }
+      if (lines749.length) knowText = lines749.join('\n')
+    }
+    recallReport.details['knowledge_items'] = knowText ? countLines(knowText) : 0
+    const deduped = dedupeRepeatedItems(timelinePayload, seenMap, 2)
+    const keptItems = itemsOf(deduped).length
+    recallReport.kept_items = keptItems
+    recallReport.dedupe_dropped = Math.max(0, timelineItems.length - keptItems)
+    const timelineText = formatTimelineDecayed(deduped, { unit: sessionUnitOf(sid) })
+    // issue #749：knowledge 条目在前（跨会话知识），时间线在后（本会话工作记忆）
+    // ⚠️ 后缀表达式**逐字**沿用旧实现（含 identityHint 返回空串时照样拼 '\n' 的行为）：
+    // 注入正文必须与重构前逐字节相同，否则「每步照旧 push」的稳定性判据会翻车。
+    const hintSuffix = (timelineText && !timelineText.includes('身份未登记'))
+      ? '\n' + identityHint(sessionUnitOf(sid))
+      : ''
+    const text = [knowText, timelineText].filter(Boolean).join('\n') + hintSuffix
+    // 脱敏与截断只作用于**注入副本**（issue #354 [P1-14]）：库内原文保真。
+    // desensitize 返回 null = 整条除了占位符没有别的内容（纯凭据），此时不注入。
+    recallReport.raw_chars = text.length
+    recallReport.details['identity_hint'] = !!hintSuffix.trim()
+    const recallClipped = truncateSafe(text, RECALL_MAX_CHARS)
+    recallReport.truncated_chars = Math.max(0, text.length - recallClipped.length)
+    const recallBody = desensitize(recallClipped)
+    // 块级与渲染器级各判一次：条目级凭据由 formatTimelineDecayed 的先脱敏后截断处理，
+    // 此时块级 desensitize 看到的已是占位串（不会改写），只看块级会漏报。
+    recallReport.desensitized = (recallBody !== null && recallBody !== recallClipped)
+      ? 'block'
+      : (timelineItems.some((it) => wouldRedact(String(it['preview'] ?? ''))) ? 'renderer' : 'none')
+    recallReport.desense_chars = recallClipped.length - (recallBody ?? '').length
+    recallReport.rendered_lines = countLines(recallBody ?? '')
+    if (recallBody) {
+      blocks.push({
+        name: 'lingshu:auto-recall',
+        label: '【灵枢最近记忆】',
+        body: recallBody,
+      })
+      recallReport.emitted = true
+    } else {
+      recallReport.skip_reason = text.trim()
+        ? 'all-credentials: 整块只剩凭据占位（desensitize→null），真实注入同样不发'
+        : (timelineItems.length
+          ? 'empty: 条目全部被层过滤或预览为空（recallSkipItem）'
+          : 'empty: 服务端 timeline 无条目')
+    }
+  } catch (err) {
+    logger.warn(`dsh-memory: 自动召回注入失败（已跳过该块）: ${redactForLog(err)}`)
+    recallReport.skip_reason = `error: ${redactForLog(err)}`
+  }
+
+  // ── ② 身份锚点（issue #715：**独立取数**，不带会话过滤——self/anchor 恒为
+  //    unattributed，用会话过滤去筛人格节点是类别错误）──────────────────────
+  const identityReport: InjectionBlockReport = {
+    kind: 'identity-anchor',
+    name: 'lingshu:identity-anchor',
+    label: '【灵枢身份锚点】（self/anchor 层，独立预算）',
+    source: 'stg timeline（不带会话过滤；只取 self/anchor 层）',
+    fetched_items: 0, kept_items: 0, dedupe_dropped: 0, rendered_lines: 0,
+    raw_chars: 0, truncated_chars: 0, desense_chars: 0, desensitized: 'none',
+    emitted: false, skip_reason: null, details: { anchor_items: 0 },
+  }
+  reports.push(identityReport)
+  if (opts.autoRecallIdentity !== true) {
+    identityReport.skip_reason = 'disabled: memory.autoRecallIdentity=false（真实注入也不生成此块）'
+  } else {
+    try {
+      const identityPayload = await graph.timeline(IDENTITY_MAX_ITEMS * 3, {})
+      identityReport.fetched_items = itemsOf(identityPayload).length
+      const idText = renderIdentityAnchors(identityPayload)
+      identityReport.raw_chars = idText.length
+      identityReport.rendered_lines = countLines(idText)
+      identityReport.kept_items = identityReport.rendered_lines
+      identityReport.details['anchor_items'] = identityReport.rendered_lines
+      // 该渲染器内部已先脱敏（redactKeepPlaceholders）再截断——块级 desensitize 此时
+      // 看到的已是占位串，故按**源条目**判定（同一套规则，非另写判据）。
+      identityReport.desensitized = itemsOf(identityPayload)
+        .some((it) => wouldRedact(String(it['preview'] ?? ''))) ? 'renderer' : 'none'
+      if (idText) {
+        blocks.push({
+          name: 'lingshu:identity-anchor',
+          label: '【灵枢身份锚点】（self/anchor 层，独立预算）',
+          body: idText,
+        })
+        identityReport.emitted = true
+      } else {
+        logger.info(
+          'dsh-memory: autoRecallIdentity 已开启但无可注入的身份节点'
+          + '（self/anchor 层为空——请用 cg(op=identity, action=anchor) 建立锚点）')
+        identityReport.skip_reason =
+          'empty: self/anchor 层无可用节点（用 cg(op=identity, action=anchor) 建锚点）'
+      }
+    } catch (err) {
+      logger.warn(`dsh-memory: 身份锚点注入失败（已跳过该块）: ${redactForLog(err)}`)
+      identityReport.skip_reason = `error: ${redactForLog(err)}`
+    }
+  }
+
+  // ── ③ 本会话近期对话（contextWindow 注入面）─────────────────────────────
+  const windowReport: InjectionBlockReport = {
+    kind: 'session-window',
+    name: 'lingshu:session-window',
+    label: '【本会话近期对话】',
+    source: `cg session/recall（本会话，recent_limit=${String(cw.turns)}，budget=${String(WINDOW_BUDGET_TOKENS)} tok）`,
+    fetched_items: 0, kept_items: 0, dedupe_dropped: 0, rendered_lines: 0,
+    raw_chars: 0, truncated_chars: 0, desense_chars: 0, desensitized: 'none',
+    emitted: false, skip_reason: null, details: { degraded: [] },
+  }
+  reports.push(windowReport)
+  if (!cw.enabled) {
+    windowReport.skip_reason = 'disabled: memory.contextWindow.enabled=false（真实注入也不生成此块）'
+  } else {
+    try {
+      const win = await graph.sessionRecall(sid, cw.turns, WINDOW_BUDGET_TOKENS)
+      const winDegraded: unknown[] = Array.isArray((win as { degraded?: unknown })?.degraded)
+        ? (win as { degraded: unknown[] }).degraded
+        : []
+      const winRecent = (win && typeof win === 'object' && Array.isArray((win as { recent?: unknown }).recent))
+        ? ((win as { recent: unknown[] }).recent).length
+        : 0
+      windowReport.fetched_items = winRecent
+      windowReport.details['degraded'] = winDegraded.map((d) => String(d))
+      if (winDegraded.some((d) => String(d) === 'recent_global_window')) {
+        // fail-closed：降级时原样注入等于用块标题误导模型，宁可少注入。
+        logger.warn('dsh-memory: 会话窗口取数已降级为全局窗口（缺会话标识），'
+          + '为避免跨会话注入已跳过本会话窗口块')
+        windowReport.skip_reason =
+          'fail-closed: 取数降级为全局窗口（recent_global_window），为避免跨会话注入已跳过'
+      } else {
+        const winText = formatSessionWindow(win, cw.turns, { session: sid })
+        // 同 auto-recall：纯凭据窗口（desensitize → null）不注入。
+        const winSafe = winText ? desensitize(winText) : null
+        windowReport.raw_chars = winText.length
+        windowReport.rendered_lines = countLines(winText)
+        windowReport.desensitized = (winSafe !== null && winSafe !== winText)
+          ? 'block'
+          : (((win as { recent?: unknown[] } | null)?.recent ?? [])
+              .some((it) => wouldRedact(String((it as Record<string, unknown>)['text'] ?? '')))
+            ? 'renderer'
+            : 'none')
+        windowReport.desense_chars = winText.length - (winSafe ?? '').length
+        windowReport.kept_items = countLines(winSafe ?? '')
+        if (winSafe) {
+          blocks.push({
+            name: 'lingshu:session-window',
+            label: '【本会话近期对话】',
+            body: winSafe,
+          })
+          windowReport.emitted = true
+        } else {
+          windowReport.skip_reason = winText
+            ? 'all-credentials: 窗口整段只剩凭据占位（desensitize→null），真实注入同样不发'
+            : 'empty: 本会话窗口无条目'
+        }
+      }
+    } catch (err) {
+      logger.warn(`dsh-memory: 本会话窗口注入失败（已跳过该块）: ${redactForLog(err)}`)
+      windowReport.skip_reason = `error: ${redactForLog(err)}`
+    }
+  }
+
+  if (!sid) {
+    notes.push('会话标识为空：真实注入此时**不下发任何块**（agent/pre-step 与 assemble 两路都以空 sid 提前返回），预览仅按空会话取数。')
+  }
+  if (opts.autoRecall !== true) {
+    notes.push('memory.autoRecall=false：真实注入面整体关闭，本预览只演示内核此刻会渲染什么。')
+  }
+  if (overridden) {
+    notes.push(`limit=${String(recallLimit)} 覆盖了 memory.autoRecallLimit=${String(configuredLimit)}——`
+      + '此时输出**不再**与真实注入逐字可比（缺省 limit 才可比）。')
+  }
+  if (reports.some((r) => r.desensitized !== 'none')) {
+    notes.push('有块发生脱敏：正文已与库内原文不同（与真实注入同一口径，库内原文保真）。')
+  }
+  if (reports.some((r) => r.truncated_chars > 0)) {
+    notes.push('有块被外层 truncateSafe 截断：见 truncated_chars（块内逐条预算截断不另计）。')
+  }
+
+  const totalChars = blocks.reduce((n, b) => n + b.body.length, 0)
+  return {
+    blocks,
+    diagnostics: {
+      session: sid,
+      graph_ready: (() => { try { return graph.isReady() } catch { return false } })(),
+      inject_via: String(opts.injectVia ?? 'message'),
+      auto_recall_enabled: opts.autoRecall === true,
+      auto_recall_limit: recallLimit,
+      recall_limit_overridden: overridden,
+      identity_block_enabled: opts.autoRecallIdentity === true,
+      context_window: { enabled: cw.enabled, turns: cw.turns },
+      dedupe_cap: 2,
+      seen_key: seenKey,
+      state_advanced: deps.advanceState,
+      blocks_emitted: blocks.length,
+      total_chars: totalChars,
+      notes,
+      blocks: reports,
+    },
+  }
+}
+
+/** 注入成品预览的单块（对外的稳定形状：design 定稿 `{label, body, chars}`）。 */
+export interface InjectionPreviewBlock { label: string; body: string; chars: number }
+
+/** 注入成品预览的诊断（成功形态带上预览专用字段）。 */
+export type InjectionPreviewDiagnostics =
+  & InjectionDiagnostics
+  & {
+    /** 恒 true：本结果来自预览面（非真实注入）。 */
+    preview: true
+    /** 会话标识来源：参数 or 进程级当前会话。 */
+    session_source: 'param' | 'current'
+  }
+
+/** `mdcg_inject_preview` 的返回值（design 定稿结构）。 */
+export interface InjectionPreviewResult {
+  ok: boolean
+  session: string
+  blocks: InjectionPreviewBlock[]
+  total_chars: number
+  /** 成功 = 带诊断的完整形态；内核整体失败 = `{ error }`（诚实，不假装正常）。 */
+  diagnostics: InjectionPreviewDiagnostics | { error: string }
+}
+
+/** `mdcg_inject_preview` 的入参。 */
+export interface InjectionPreviewArgs { session?: string; limit?: number }
+
+/** 注入钩子的收尾函数；**额外挂**一个零副作用的预览入口。
+ *
+ *  为什么挂在 disposer 上而不是改返回值形状：既有调用方一律把它当 `() => void`
+ *  用（index.ts 的 `disposers.push`、测试的 `close()`），加一个属性不破坏任何既有
+ *  用法，也不必让预览绕过 installMemoryHooks 另建一份闭包状态（预览必须看到**同一个**
+ *  injectSeen / lastUserText）。 */
+export interface MemoryHooksDisposer {
+  (): void
+  /** 注入成品预览：真实注入的同一份内核 + 一次性克隆的配额表 ⇒ 零副作用。
+   *  开关（memory.injectDebug）只决定**宿主侧是否注册工具**，本方法恒可用。 */
+  previewInjection: (args?: InjectionPreviewArgs) => Promise<InjectionPreviewResult>
+}
+
+/** 把预览入口挂到 disposer 上（类型收紧单点）。 */
+function attachPreview(
+  dispose: () => void,
+  preview: MemoryHooksDisposer['previewInjection'],
+): MemoryHooksDisposer {
+  const fn = dispose as MemoryHooksDisposer
+  fn.previewInjection = preview
+  return fn
+}
+
+export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: MemoryHooksOptions): MemoryHooksDisposer {
   if (!mdcg) {
     ctx.logger.warn('dsh-memory: 认知图未启用（config.mdcg.enabled=false），自动记忆已停用')
-    return () => {}
+    // 预览工具在 mdcg 关闭时仍可能被注册（injectDebug 是独立开关）——此时如实返回
+    // 「没有可取的图」，而不是伪造一份空块。
+    return attachPreview(() => {}, async (args: InjectionPreviewArgs = {}) => ({
+      ok: false,
+      session: typeof args.session === 'string' ? args.session.trim() : '',
+      blocks: [],
+      total_chars: 0,
+      diagnostics: { error: '认知图未启用（config.mdcg.enabled=false）：没有可取数的图客户端' },
+    }))
   }
   const graph = mdcg
 
@@ -1179,10 +1668,6 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
   // 为什么不在旧通道里"把文本稳定住"：那只能减少**空转**；记忆真变时仍要整份
   // 重发。聚合边界不改，代价就还在。
 
-  /** 一块待注入内容。`body` 是**未包裹**的正文（已脱敏、已截断）；
-   *  `label` 是块标题（contexts 通道把它拼在正文前）；`name` 是归属名与去重键。 */
-  interface InjectionBlock { name: string; label: string; body: string }
-
   /** 真实轮次计数（session → 用户消息条数）。issue #645：计轮单位必须是「用户回合」，
    *  不是 assemble 次数——实测一步约 10 次 assemble，按 assemble 计数会把「每 10 轮」
    *  退化成「每一步」，提醒于是常驻上下文、agent 反复空转归档。 */
@@ -1207,119 +1692,76 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
     return Math.min(100, n)
   })()
 
-  /** 取数 + 渲染三块内容。分块降级：单块失败只 warn 并跳过该块，绝不越过会话流边界。 */
+  /** 取数 + 渲染三块内容（**真实注入路径**）：内核的单薄包装，只做参数绑定。
+   *  分块降级在内核里：单块失败只 warn 并跳过该块，绝不越过会话流边界。
+   *
+   *  ⚠️ 这里**不许**再写任何渲染判据——手一滑就会与 `mdcg_inject_preview` 漂移。 */
   const buildInjectionBlocks = async (sid: string): Promise<InjectionBlock[]> => {
-    const blocks: InjectionBlock[] = []
-    const recallLimit = Math.max(1, Math.min(10, opts.autoRecallLimit || 4))
-    const seenKey = sid || '__no_sid__'
-    let seenMap = injectSeen.get(seenKey)
-    if (!seenMap) { seenMap = new Map<string, number>(); injectSeen.set(seenKey, seenMap) }
-
-    // ① 最近记忆（含 issue #749 跨会话 knowledge 浮现）
-    try {
-      const timelinePayload = await graph.timeline(recallLimit, sid ? { session: sid } : {})
-      // issue #749：拿最近一条用户消息做一次查询式检索，**不带会话过滤**——不走会话
-      // 过滤才可能跨会话；private/secret 属会话绑定档，服务端 _readable 会挡住。
-      let knowItems: Array<Record<string, unknown>> = []
-      try {
-        const q749 = sid ? lastUserText.get(sid) : undefined
-        if (q749) {
-          const kr = await graph.read(q749.slice(0, 200), { k: recallLimit })
-          knowItems = normalizeReadItems(kr)
-            // 只取非 contextual 层：contextual 由 timeline 块负责，避免同一批裸消息被两条通路各贴一遍。
-            .filter((it) => String((it || {})['layer'] ?? '') !== 'contextual')
-            // 条件闸判不可用（issue #722）的不进注入面
-            .filter((it) => it['usable'] !== false)
-        }
-      } catch (err) {
-        ctx.logger.info(`dsh-memory: 跨会话知识检索未生效（已跳过）: ${redactForLog(err)}`)
-      }
-      let knowText = ''
-      if (knowItems.length) {
-        const seenIds = new Set<string>()
-        const lines749: string[] = []
-        for (const it of knowItems) {
-          const id749 = String((it || {})['id'] ?? '')
-          if (!id749 || seenIds.has(id749)) continue
-          seenIds.add(id749)
-          const layer749 = String((it || {})['layer'] ?? '')
-          const prev749 = String((it || {})['preview'] ?? '').replace(/\s+/g, ' ').trim()
-          if (!prev749) continue
-          lines749.push(`- [${layer749 || 'knowledge'}] ${prev749}`)
-          if (lines749.length >= recallLimit) break
-        }
-        if (lines749.length) knowText = lines749.join('\n')
-      }
-      const timelineText = formatTimelineDecayed(dedupeRepeatedItems(timelinePayload, seenMap, 2),
-        { unit: sessionUnitOf(sid) })
-      // issue #749：knowledge 条目在前（跨会话知识），时间线在后（本会话工作记忆）
-      const text = [knowText, timelineText].filter(Boolean).join('\n')
-        + (timelineText && !timelineText.includes('身份未登记') ? '\n' + identityHint(sessionUnitOf(sid)) : '')
-      // 脱敏与截断只作用于**注入副本**（issue #354 [P1-14]）：库内原文保真。
-      // desensitize 返回 null = 整条除了占位符没有别的内容（纯凭据），此时不注入。
-      const recallBody = desensitize(truncateSafe(text, RECALL_MAX_CHARS))
-      if (recallBody) {
-        blocks.push({
-          name: 'lingshu:auto-recall',
-          label: '【灵枢最近记忆】',
-          body: recallBody,
-        })
-      }
-    } catch (err) {
-      ctx.logger.warn(`dsh-memory: 自动召回注入失败（已跳过该块）: ${redactForLog(err)}`)
-    }
-
-    // ② 身份锚点（issue #715：**独立取数**，不带会话过滤——self/anchor 恒为
-    //    unattributed，用会话过滤去筛人格节点是类别错误）
-    if (opts.autoRecallIdentity === true) {
-      try {
-        const identityPayload = await graph.timeline(IDENTITY_MAX_ITEMS * 3, {})
-        const idText = renderIdentityAnchors(identityPayload)
-        if (idText) {
-          blocks.push({
-            name: 'lingshu:identity-anchor',
-            label: '【灵枢身份锚点】（self/anchor 层，独立预算）',
-            body: idText,
-          })
-        } else {
-          ctx.logger.info(
-            'dsh-memory: autoRecallIdentity 已开启但无可注入的身份节点'
-            + '（self/anchor 层为空——请用 cg(op=identity, action=anchor) 建立锚点）')
-        }
-      } catch (err) {
-        ctx.logger.warn(`dsh-memory: 身份锚点注入失败（已跳过该块）: ${redactForLog(err)}`)
-      }
-    }
-
-    // ③ 本会话近期对话（contextWindow 注入面）
-    if (cwEnabled) {
-      try {
-        const win = await graph.sessionRecall(sid, cwTurns, WINDOW_BUDGET_TOKENS)
-        const winDegraded: unknown[] = Array.isArray((win as { degraded?: unknown })?.degraded)
-          ? (win as { degraded: unknown[] }).degraded
-          : []
-        if (winDegraded.some((d) => String(d) === 'recent_global_window')) {
-          // fail-closed：降级时原样注入等于用块标题误导模型，宁可少注入。
-          ctx.logger.warn('dsh-memory: 会话窗口取数已降级为全局窗口（缺会话标识），'
-            + '为避免跨会话注入已跳过本会话窗口块')
-        } else {
-          const winText = formatSessionWindow(win, cwTurns, { session: sid })
-          // 同 auto-recall：纯凭据窗口（desensitize → null）不注入。
-          const winSafe = winText ? desensitize(winText) : null
-          if (winSafe) {
-            blocks.push({
-              name: 'lingshu:session-window',
-              label: '【本会话近期对话】',
-              body: winSafe,
-            })
-          }
-        }
-      } catch (err) {
-        ctx.logger.warn(`dsh-memory: 本会话窗口注入失败（已跳过该块）: ${redactForLog(err)}`)
-      }
-    }
+    const { blocks } = await buildInjectionBlocksKernel({
+      session: sid,
+      graph,
+      opts,
+      // 真实路径：推进实例级配额表（issue #739 的「同一条最多贴 2 次」）。
+      seenStore: injectSeen,
+      queryText: sid ? lastUserText.get(sid) : undefined,
+      advanceState: true,
+      cw: { enabled: cwEnabled, turns: cwTurns },
+      logger: ctx.logger,
+    })
     return blocks
   }
+
+  /** 注入成品预览（`mdcg_inject_preview` 的实现）——**零副作用**是硬约束：
+   *   - 去重配额传**一次性深克隆**（`cloneSeenStore`）⇒ 连续预览 N 次与 0 次等价，
+   *     「看了预览，真注入就少一条」在此被切断；
+   *   - `advanceState=false` ⇒ 内核再克隆一层兜底；
+   *   - 不碰 `lastSent` / `lastInjected` / `lastUserText` / `pendingReminder` /
+   *     `userTurns` / `injectSeen` 本体；
+   *   - 不写记忆库、不落 `_audit.jsonl`（审计只在写入/过滤分支里记，预览一行都不进）。 */
+  const previewInjection = async (
+    args: InjectionPreviewArgs = {},
+  ): Promise<InjectionPreviewResult> => {
+    const asked = typeof args.session === 'string' ? args.session.trim() : ''
+    const sid = asked || currentSession()
+    const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? args.limit : undefined
+    try {
+      const result = await buildInjectionBlocksKernel({
+        session: sid,
+        graph,
+        opts,
+        seenStore: cloneSeenStore(injectSeen),
+        queryText: sid ? lastUserText.get(sid) : undefined,
+        advanceState: false,
+        cw: { enabled: cwEnabled, turns: cwTurns },
+        logger: ctx.logger,
+        ...(limit === undefined ? {} : { recallLimitOverride: limit }),
+      })
+      const blocks: InjectionPreviewBlock[] = result.blocks.map((b) => ({
+        label: b.label, body: b.body, chars: b.body.length,
+      }))
+      return {
+        ok: true,
+        session: sid,
+        blocks,
+        total_chars: blocks.reduce((n, b) => n + b.chars, 0),
+        diagnostics: {
+          ...result.diagnostics,
+          preview: true,
+          session_source: asked ? 'param' : 'current',
+        },
+      }
+    } catch (err) {
+      // 内核逐块 try/catch，整体不应失败；真失败就如实说，不假装「零块 = 正常」。
+      return {
+        ok: false,
+        session: sid,
+        blocks: [],
+        total_chars: 0,
+        diagnostics: { error: `注入内核整体失败：${redactForLog(err)}` },
+      }
+    }
+  }
+
 
   /** 投递通道：`message`（缺省，自建消息）或 `context`（旧行为，整份快照）。 */
   const injectVia = opts.injectVia ?? 'message'
@@ -1593,7 +2035,7 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
   })
 
   let reported = false
-  return () => {
+  const dispose = (): void => {
     if (reported) return
     reported = true
     try {
@@ -1601,6 +2043,9 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
       if (summary) ctx.logger.info(summary)
     } catch { diagnosticFailuresSilently += 1 /* 诊断输出失败不得阻断插件收尾 */ }
   }
+  // 预览入口挂在这个 disposer 上（见 MemoryHooksDisposer 注释）：既有调用方把它当
+  // `() => void` 用的一切写法都不变。
+  return attachPreview(dispose, previewInjection)
 }
 
 
