@@ -15,7 +15,11 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { ParameterPropertySpec, ParameterSchemaSpec, ValueSchemaSpec } from '@deepseek-ai/dsh-tools'
 import type { LingshuBridge, McpTool } from './bridge.ts'
 // 注入预览（仅调试）：结果类型与注册面共用 hooks 的内核类型（纯类型导入，运行期不解析）。
-import type { InjectionPreviewResult } from './hooks.ts'
+import type {
+  InjectionPreviewBlock,
+  InjectionPreviewDiagnostics,
+  InjectionPreviewResult,
+} from './hooks.ts'
 // B 治本批（2026-10-06）：写归因注入单点（运行期会话 → 写归因调用）。
 // 运行时导入写 `.js`（本仓口径：type-only 才写 `.ts`，tsconfig 未开
 // allowImportingTsExtensions —— 值导入写 `.ts` 会 TS5097 编译失败）。
@@ -339,7 +343,13 @@ export async function registerInjectPreviewTool(
     description:
       '【仅调试】预览自动注入的**块正文**：返回与真实注入同一份内核渲染出的块'
       + '（label / body / chars）与诊断（每块来源、命中条数、被截断/去重/脱敏的读数、'
-      + '以及「为什么这块是空的」）。零副作用：不写记忆库、不落审计、不消耗注入去重配额，'
+      + '以及「为什么这块是空的」）。'
+      + '**另给 would_send**：这一步真注入会不会发这块，以及不发的那一条判据'
+      + '（auto_recall_off / graph_not_ready / no_session / unchanged / throttled / no_llm）'
+      + '——正文渲染得出来不等于会发，这是最容易误判的地方。'
+      + 'would_send 是**调用时刻的预测**：injectIntervalMs>0 时对时间敏感；'
+      + '宿主 llm 模块未解析时该闸门未验证（见 diagnostics.llm_module）。'
+      + '零副作用：不写记忆库、不落审计、不消耗注入去重配额，'
       + '连续预览不会改变真实注入。session 缺省=当前会话；limit 缺省=memory.autoRecallLimit'
       + '（改了 limit 就与真实注入不再逐字可比）。'
       + '⚠️ 边界：只到「块正文」为止——最外层 renderUntrustedMemoryBlock 的'
@@ -392,16 +402,22 @@ export async function registerInjectPreviewTool(
  *  `renderUntrustedMemoryBlock` 包裹与 `neutralizeUntrustedBoundary` 打断，
  *  也不含逢十轮提醒块。夸大一分，排障时就会多信一分。 */
 export function renderInjectPreview(value: InjectionPreviewResult): string {
+  const d = value.diagnostics as Partial<InjectionPreviewDiagnostics>
+  const sendTag = (b: InjectionPreviewBlock): string =>
+    b.would_send ? '会发' : `不发（${b.would_send_reason ?? 'unknown'}）`
   const parts: string[] = [
     `【注入块正文预览】ok=${String(value.ok)} session=${value.session || '(空)'}`
-    + ` blocks=${String(value.blocks.length)} total_chars=${String(value.total_chars)}`,
+    + ` blocks=${String(value.blocks.length)} total_chars=${String(value.total_chars)}`
+    + (typeof d.would_send === 'boolean'
+      ? ` would_send=${String(d.would_send)}（${d.would_send_channel ?? '?'} 通道）`
+      : ''),
     // ⚠️ 此处**不得**写边界标记字面量：守卫 test/untrusted_memory ⑦ 要求该字面量
     // 只出现在 src/lib/prompt_safety.ts（单点），散落副本一律判红。
     '（边界：只到块正文；renderUntrustedMemoryBlock 的边界包裹/免责声明与'
     + ' neutralizeUntrustedBoundary 打断，以及逢十轮提醒块，都不在预览内）',
   ]
   value.blocks.forEach((b, i) => {
-    parts.push(`──── ${String(i + 1)}. ${b.label}（${String(b.chars)} 字）────`)
+    parts.push(`──── ${String(i + 1)}. ${b.label}（${String(b.chars)} 字）· ${sendTag(b)} ────`)
     parts.push(b.body)
   })
   if (value.blocks.length === 0) {

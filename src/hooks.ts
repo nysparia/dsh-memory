@@ -1419,8 +1419,23 @@ export async function buildInjectionBlocksKernel(deps: InjectionKernelDeps): Pro
   }
 }
 
-/** 注入成品预览的单块（对外的稳定形状：design 定稿 `{label, body, chars}`）。 */
-export interface InjectionPreviewBlock { label: string; body: string; chars: number }
+/** 注入成品预览的单块：`{label, body, chars}` + 发送判据。
+ *
+ *  `would_send` 回答的是「**这一步**真注入会不会发这块」。块正文渲染得出来，
+ *  不等于会发：内容逐字未变、`injectIntervalMs` 未到、`autoRecall=false`、
+ *  图未就绪、无会话标识、宿主缺 llm 模块——六种情况都会让真注入静默，
+ *  而预览照样显示有块。这正是最容易误判的地方，故逐块给出。
+ *
+ *  `would_send_reason` 为 null = 会发；否则是**不发的那一条**判据
+ *  （`auto_recall_off` / `graph_not_ready` / `no_session` / `unchanged` /
+ *  `throttled` / `no_llm`），与真注入站点逐条对齐（见 wouldSendFor）。 */
+export interface InjectionPreviewBlock {
+  label: string
+  body: string
+  chars: number
+  would_send: boolean
+  would_send_reason: string | null
+}
 
 /** 注入成品预览的诊断（成功形态带上预览专用字段）。 */
 export type InjectionPreviewDiagnostics =
@@ -1430,6 +1445,13 @@ export type InjectionPreviewDiagnostics =
     preview: true
     /** 会话标识来源：参数 or 进程级当前会话。 */
     session_source: 'param' | 'current'
+    /** 任一块会发 ⇒ true。逐块判据见 `blocks[].would_send`（可能只有部分块会发）。 */
+    would_send: boolean
+    /** 判据所属通道：两通道的闸门不同（message 看 lastSent/间隔，context 看 deltaBlock）。 */
+    would_send_channel: 'message' | 'context'
+    /** 宿主 llm 模块解析状态。message 通道缺它则静默不发；`unresolved` = 预览
+     *  不主动 import（零副作用），该闸门**未验证**，真注入时才见分晓。 */
+    llm_module: 'resolved' | 'missing' | 'unresolved'
   }
 
 /** `mdcg_inject_preview` 的返回值（design 定稿结构）。 */
@@ -1736,9 +1758,27 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
         logger: ctx.logger,
         ...(limit === undefined ? {} : { recallLimitOverride: limit }),
       })
-      const blocks: InjectionPreviewBlock[] = result.blocks.map((b) => ({
-        label: b.label, body: b.body, chars: b.body.length,
-      }))
+      const now = Date.now()
+      const blocks: InjectionPreviewBlock[] = result.blocks.map((b) => {
+        const w = wouldSendFor(b, sid, now)
+        return {
+          label: b.label, body: b.body, chars: b.body.length,
+          would_send: w.send, would_send_reason: w.reason,
+        }
+      })
+      // 发送判据的**已知盲区**必须写在明面上，否则 would_send=true 会被当成保证。
+      const sendNotes: string[] = []
+      if (blocks.length === 0) {
+        sendNotes.push('零块：真注入此刻同样不下发任何块（would_send=false 是结论，不是预测）。')
+      }
+      if (injectGapMs > 0) {
+        sendNotes.push(`memory.injectIntervalMs=${String(injectGapMs)}ms 生效：would_send 对**时间**敏感——`
+          + '预览时刻与真步时刻不同，可能给出不同答案（预览说 false，稍后真步可能就发了）。')
+      }
+      if (llmModule === undefined) {
+        sendNotes.push('宿主 llm 模块尚未解析：预览不主动 import（零副作用），故「缺 llm 则静默不发」'
+          + '这一闸门**未验证**；真注入时才见分晓。')
+      }
       return {
         ok: true,
         session: sid,
@@ -1748,6 +1788,10 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
           ...result.diagnostics,
           preview: true,
           session_source: asked ? 'param' : 'current',
+          would_send: blocks.some((b) => b.would_send),
+          would_send_channel: injectVia === 'context' ? 'context' : 'message',
+          llm_module: llmModule === null ? 'missing' : llmModule === undefined ? 'unresolved' : 'resolved',
+          notes: [...result.diagnostics.notes, ...sendNotes],
         },
       }
     } catch (err) {
@@ -1778,6 +1822,43 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
   // `@deepseek-ai/dsh-llm` 是 optional peer（#222：缺包时整包仍必须能加载），
   // 故在真正要发消息时才惰性解析；解析不到就跳过注入（宿主没有 llm 时也没有模型请求）。
   let llmModule: typeof import('@deepseek-ai/dsh-llm') | null | undefined
+
+  /** 预览专用：**这一步**真注入会不会发这块（只读判据，不推进任何状态）。
+   *
+   *  与两个真注入站点逐条对齐：
+   *   - `message`（agent/pre-step）：`autoRecall` ∧ 图就绪 ∧ 有 sid，再逐块过
+   *     「正文与 lastSent 逐字相同 → 不发」「injectGapMs 未到 → 不发」
+   *     「宿主缺 llm 模块 → 不发」；
+   *   - `context`（system-prompt/assemble）：`autoRecall` ∧ 图就绪，再逐块过
+   *     `deltaBlock(...).mode === 'stub'`（与上一轮相同 → 不发）。
+   *
+   *  ⚠️ 这是**调用时刻**的预测，不是保证：`injectIntervalMs` 让它对时间敏感。
+   *  ⚠️ 判据改动必须同步改真注入站点，否则预览会重新变成「好看但不准」。 */
+  const wouldSendFor = (
+    block: InjectionBlock,
+    sid: string,
+    now: number,
+  ): { send: boolean; reason: string | null } => {
+    if (opts.autoRecall !== true) return { send: false, reason: 'auto_recall_off' }
+    let ready = false
+    try { ready = graph.isReady() } catch { ready = false }
+    if (!ready) return { send: false, reason: 'graph_not_ready' }
+    if (injectVia === 'context') {
+      const delta = deltaBlock(prevInjected(sid, block.name), block.body, block.label)
+      return delta.mode === 'stub'
+        ? { send: false, reason: 'unchanged' }
+        : { send: true, reason: null }
+    }
+    if (!sid) return { send: false, reason: 'no_session' }
+    const prev = lastSent.get(sid)?.get(block.name)
+    if (prev && prev.body === block.body) return { send: false, reason: 'unchanged' }
+    if (prev && injectGapMs > 0 && now - prev.at < injectGapMs) {
+      return { send: false, reason: 'throttled' }
+    }
+    if (llmModule === null) return { send: false, reason: 'no_llm' }
+    return { send: true, reason: null }
+  }
+
   const makeMemoryMessage = async (block: InjectionBlock): Promise<UserMessage | null> => {
     if (llmModule === undefined) {
       try { llmModule = await import('@deepseek-ai/dsh-llm') } catch { llmModule = null }

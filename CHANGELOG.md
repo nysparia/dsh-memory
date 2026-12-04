@@ -20,6 +20,18 @@
   旧通道由既有 `recall-stability` / `context-window` / `inject-dedupe-739` 等守卫在
   `injectVia: 'context'` 下继续覆盖。
 
+- **新增仅调试的注入预览工具 `mdcg_inject_preview`（默认不注册）**：回答「这一步自动注入
+  到底会发什么」。返回与真注入**同一份内核**（`buildInjectionBlocksKernel`）渲染出的块
+  （`label` / `body` / `chars`）与诊断（每块来源、命中条数、被截断/去重/脱敏读数、
+  「为什么这块是空的」），并逐块给出 `would_send` 与**不发的那一条判据**
+  （`auto_recall_off` / `graph_not_ready` / `no_session` / `unchanged` / `throttled` / `no_llm`）
+  ——正文渲染得出来不等于会发，这是最容易误判的地方。`would_send` 是调用时刻的预测：
+  `injectIntervalMs>0` 时对时间敏感，宿主 llm 模块未解析时该闸门未验证（见 `diagnostics.llm_module`）。
+  零副作用：去重配额传一次性克隆、`advanceState=false`、不写库不落审计，连续预览不改变真实注入。
+  开关：`memory.injectDebug=true` 或 `MDCG_INJECT_DEBUG=1`；关闭时连 `defineTool` 都不 import，
+  工具目录零影响。边界：只到块正文，不含 `renderUntrustedMemoryBlock` 的边界包裹与
+  `neutralizeUntrustedBoundary` 打断，也不含逢十轮提醒块。守卫 `test/inject-preview.test.ts`。
+
 - **`#997` `cg op=read` 返回体含大量调试/遥测字段**：`bm25` 统计、`path_fingerprint.provenance`
   全量、以及每条 `frontmatter` 的评分字段都会原样回给宿主，而 `budget_tokens` 只约束正文。
   新增 `_slim_read_out()`：缺省摘掉顶层与 `meta` 里的遥测块，`pack`/`results` 只留白名单键，

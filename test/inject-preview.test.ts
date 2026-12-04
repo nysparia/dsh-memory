@@ -428,7 +428,8 @@ test('D6 人读渲染：正文原样（换行不转义），诊断给 JSON', () 
   const text = renderInjectPreview({
     ok: true,
     session: 'sess_W',
-    blocks: [{ label: '【灵枢最近记忆】', body: '- [contextual] 第一行\n- [knowledge] 第二行', chars: 33 }],
+    blocks: [{ label: '【灵枢最近记忆】', body: '- [contextual] 第一行\n- [knowledge] 第二行', chars: 33,
+      would_send: true, would_send_reason: null }],
     total_chars: 33,
     diagnostics: {
       error: 'x',
@@ -438,4 +439,107 @@ test('D6 人读渲染：正文原样（换行不转义），诊断给 JSON', () 
   assert.ok(text.includes('【灵枢最近记忆】（33 字）'))
   assert.ok(text.includes('逢十轮提醒块') && text.includes('都不在预览内'),
     '渲染面必须写明 turnReminder 不在范围内')
+})
+
+// ─────────────────────────────────────────────────────────── E 发送判据 would_send
+//
+// 这一组守的是**最容易误判的那件事**：块正文渲染得出来，不等于这一步真会发。
+// 六种静默（autoRecall 关 / 图未就绪 / 无会话 / 内容未变 / 间隔未到 / 缺 llm）
+// 里，前五种都能在预览里被指出来；第六种（llm 未解析）如实标「未验证」。
+
+test('E1 首轮（无发送账）：三块 would_send=true，通道=message', async () => {
+  const graph = makeGraph({ recallItems: RECALL_ITEMS, identityItems: IDENTITY_ITEMS, recent: WINDOW_ITEMS })
+  const h = makeHarness(graph, { autoRecallIdentity: true })
+  const r = await h.handle.previewInjection({ session: 'sess_S1' })
+  assert.equal(r.blocks.length, 3, '三块都应产出')
+  for (const b of r.blocks) {
+    assert.equal(b.would_send, true, `${b.label} 首轮无发送账 ⇒ 会发`)
+    assert.equal(b.would_send_reason, null, '会发时 reason 必须为 null')
+  }
+  const d = r.diagnostics as { would_send: boolean; would_send_channel: string }
+  assert.equal(d.would_send, true, '任一块会发 ⇒ 聚合为 true')
+  assert.equal(d.would_send_channel, 'message')
+})
+
+test('E2 真注入一次后：同一内容 would_send=false / unchanged', async () => {
+  const graph = makeGraph({ recallItems: RECALL_ITEMS, identityItems: IDENTITY_ITEMS, recent: WINDOW_ITEMS })
+  const h = makeHarness(graph, { autoRecallIdentity: true })
+  const sent = await h.preStep('sess_S2')
+  assert.ok(sent.length > 0, '真注入应先发出块（否则本用例无意义）')
+  const r = await h.handle.previewInjection({ session: 'sess_S2' })
+  assert.equal(r.blocks.length, sent.length, '块数应与真注入一致')
+  for (const b of r.blocks) {
+    assert.equal(b.would_send, false, `${b.label} 内容逐字未变 ⇒ 真注入不会发`)
+    assert.equal(b.would_send_reason, 'unchanged')
+  }
+  assert.equal((r.diagnostics as { would_send: boolean }).would_send, false,
+    '全块都不发 ⇒ 聚合为 false')
+})
+
+test('E3 autoRecall=false：块照样渲染，但 would_send=false / auto_recall_off', async () => {
+  const graph = makeGraph({ recallItems: RECALL_ITEMS, identityItems: IDENTITY_ITEMS, recent: WINDOW_ITEMS })
+  const h = makeHarness(graph, { autoRecall: false, autoRecallIdentity: true })
+  const r = await h.handle.previewInjection({ session: 'sess_S3' })
+  assert.ok(r.blocks.length > 0, '内核仍渲染块——预览演示的是「会渲染什么」')
+  for (const b of r.blocks) {
+    assert.equal(b.would_send, false, '注入面整体关闭 ⇒ 一块都不发')
+    assert.equal(b.would_send_reason, 'auto_recall_off')
+  }
+})
+
+test('E4 injectIntervalMs 未到：内容变了也不发 / throttled', async () => {
+  const cfg = { recallItems: RECALL_ITEMS, identityItems: IDENTITY_ITEMS, recent: WINDOW_ITEMS }
+  const graph = makeGraph(cfg)
+  const h = makeHarness(graph, { autoRecallIdentity: true, injectIntervalMs: 60_000 })
+  await h.preStep('sess_S4')
+  // 内容变了（不是 unchanged），但 60s 间隔远未到 ⇒ 真注入仍不发。
+  cfg.recallItems = [{ id: 'n9', layer: 'knowledge', start: 9, end: 10, preview: '记忆丙：内容已变' }]
+  const r = await h.handle.previewInjection({ session: 'sess_S4' })
+  const recall = r.blocks.find((b) => b.label.includes('最近记忆'))
+  assert.ok(recall, '应有召回块')
+  assert.equal(recall!.would_send, false)
+  assert.equal(recall!.would_send_reason, 'throttled')
+  const d = r.diagnostics as { notes: string[] }
+  assert.ok(d.notes.some((n) => n.includes('injectIntervalMs') && n.includes('时间')),
+    'notes 必须写明 would_send 对时间敏感（否则会被当成保证）')
+})
+
+test('E5 零块：would_send=false 是结论而非预测', async () => {
+  const graph = makeGraph({ recallItems: [] })
+  const h = makeHarness(graph, { contextWindow: { enabled: false, turns: 10 } })
+  const r = await h.handle.previewInjection({ session: 'sess_S5' })
+  assert.equal(r.blocks.length, 0)
+  const d = r.diagnostics as { would_send: boolean; notes: string[] }
+  assert.equal(d.would_send, false)
+  assert.ok(d.notes.some((n) => n.includes('零块')), 'notes 应说明零块即不发')
+})
+
+test('E6 context 通道：真注入一次后 would_send=false / unchanged（deltaBlock 判据）', async () => {
+  const graph = makeGraph({ recallItems: RECALL_ITEMS, identityItems: IDENTITY_ITEMS, recent: WINDOW_ITEMS })
+  const h = makeHarness(graph, { injectVia: 'context', autoRecallIdentity: true })
+  const a = await h.assemble()
+  assert.ok(a.contexts.length > 0, 'context 通道应先注入（否则本用例无意义）')
+  const r = await h.handle.previewInjection({ session: 'sess_P' })
+  assert.ok(r.blocks.length > 0)
+  for (const b of r.blocks) {
+    assert.equal(b.would_send, false, `${b.label} 与上一轮相同 ⇒ 快照通道也不发`)
+    assert.equal(b.would_send_reason, 'unchanged')
+  }
+  assert.equal((r.diagnostics as { would_send_channel: string }).would_send_channel, 'context')
+})
+
+test('E7 渲染面：逐块标出会发/不发与原因', () => {
+  const text = renderInjectPreview({
+    ok: true,
+    session: 'sess_S7',
+    blocks: [
+      { label: '【A】', body: 'x', chars: 1, would_send: true, would_send_reason: null },
+      { label: '【B】', body: 'y', chars: 1, would_send: false, would_send_reason: 'unchanged' },
+    ],
+    total_chars: 2,
+    diagnostics: { would_send: true, would_send_channel: 'message' } as never,
+  })
+  assert.ok(text.includes('【A】（1 字）· 会发'), '会发的块要标「会发」')
+  assert.ok(text.includes('【B】（1 字）· 不发（unchanged）'), '不发的块要标原因')
+  assert.ok(text.includes('would_send=true（message 通道）'), '抬头给聚合判据与通道')
 })
