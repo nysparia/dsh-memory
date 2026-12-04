@@ -16,10 +16,22 @@ import { fileURLToPath } from 'node:url'
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const app = readFileSync(join(root, 'ui/minimal/payload/web/app.js'), 'utf8')
 
+/** 取 `RENDERERS.self_profile` 的源码段。
+ *
+ *  ⚠️ 终点**不能**用 `app.indexOf('    self_state:')` 直接算：文件前部有一处
+ *  **8 空格**缩进的 `self_state:`（帮助文案映射表），而 4 空格的搜索串是它的子串
+ *  ⇒ 先命中那一处 ⇒ `end < start` ⇒ `slice` 切出空串 ⇒ 本文件所有断言假红
+ *  （2026-12-03 实测：S1/S5/S6/S7/S8 五条同时红，产品代码无问题）。
+ *  故终点从起点**之后**开始找。 */
+const profileBlock = (): string => {
+  const start = app.indexOf('    self_profile:')
+  return app.slice(start, app.indexOf('    self_state:', start))
+}
+
 test('S1 主体名人类化（中文类型 + 名称，ID 只作副标）', () => {
   assert.ok(app.includes("const SUBJ_KIND={self:'自我主体'"), '缺中文类型映射')
   assert.ok(app.includes('function humanSubject('), '缺 humanSubject')
-  const blk = app.slice(app.indexOf('    self_profile:'), app.indexOf('    self_state:'))
+  const blk = profileBlock()
   assert.ok(blk.includes('humanSubject('), '身份档案未用人话名')
   assert.ok(blk.includes('主体 ID'), '内部 ID 应降为副标字段')
 })
@@ -27,7 +39,7 @@ test('S1 主体名人类化（中文类型 + 名称，ID 只作副标）', () =>
 test('S2 无时间字段不得套时间分组（消除「未知时间」）', () => {
   assert.ok(app.includes('function plainFeed('), '缺 plainFeed 平铺回退')
   assert.ok(app.includes('if(!hasTime) return plainFeed(items)'), 'groupFeed 需按有无时间字段分流')
-  const blk = app.slice(app.indexOf('    self_profile:'), app.indexOf('    self_state:'))
+  const blk = profileBlock()
   assert.ok(!blk.includes('groupFeed('), '身份档案不该走时间分组')
 })
 
@@ -48,7 +60,7 @@ test('S4 通用价值观直接引自《智能论 3.4》§2.1（防双副本漂�
 })
 
 test('S5 锚点正文按字段拆行（价值观不埋在整段里）', () => {
-  const blk = app.slice(app.indexOf('    self_profile:'), app.indexOf('    self_state:'))
+  const blk = profileBlock()
   assert.ok(blk.includes('/;'), '锚点正文需按分号拆字段')
   assert.ok(blk.includes('eyebrow'), '字段需小标题而非一整段')
 })
@@ -56,19 +68,19 @@ test('S5 锚点正文按字段拆行（价值观不埋在整段里）', () => {
 test('S6 状态值说人话（unknown → 未登记），节点数标明口径', () => {
   assert.ok(app.includes('function humanState('), '缺 humanState')
   assert.ok(app.includes("unknown:'未登记'"), '缺 unknown → 未登记 映射')
-  const blk = app.slice(app.indexOf('    self_profile:'), app.indexOf('    self_state:'))
+  const blk = profileBlock()
   assert.ok(blk.includes('humanState(s.position)'), '列表态位置需人话化')
   assert.ok(blk.includes('身份面节点'), '节点数字段需写明是身份面口径')
 })
 
 test('S7 展示名从数据取（锚点里的「身份=X」），不硬编码', () => {
   assert.ok(app.includes('function displayNameFromAnchor('), '缺 displayNameFromAnchor')
-  const blk = app.slice(app.indexOf('    self_profile:'), app.indexOf('    self_state:'))
+  const blk = profileBlock()
   assert.ok(blk.includes('displayNameFromAnchor('), '画像标题应优先用锚点里的身份名')
   assert.ok(!/lingshu['\"]?s*:s*['\"]灵枢/.test(app), '不得硬编码 lingshu→灵枢 映射')
 })
 
 test('S8 结果卡标题不与命令面板重复', () => {
-  const blk = app.slice(app.indexOf('    self_profile:'), app.indexOf('    self_state:'))
+  const blk = profileBlock()
   assert.ok(blk.includes("'读取结果 · 身份档案'"), '结果卡标题应区别于命令面板')
 })
